@@ -4,6 +4,7 @@ import sys
 import csv
 import argparse
 import av
+import cv2
 import supervision as sv
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,15 @@ def parse_args():
     parser.add_argument("--output", "-o", default=DEFAULT_OUTPUT)
     parser.add_argument("--model", "-m", default=MODEL_PATH)
     parser.add_argument("--conf", "-c", type=float, default=0.40)
-    parser.add_argument("--sample-sec", type=float, default=2.0, help="Process 1 frame every X seconds (default: 2.0)")
+    parser.add_argument("--sample-sec", type=float, default=2.0, help="Process 1 frame every X seconds")
+    
+    # Tiling / Resizing flags
+    parser.add_argument("--mode", choices=["resize", "tile", "auto"], default="auto",
+        help="resize: fast; tile: slow/high accuracy; auto: resize small, tile large (default)")
+    parser.add_argument("--tile-threshold", type=int, default=1000, help="Tile frames larger than this in auto mode")
+    parser.add_argument("--tile-size", type=int, default=704, help="Tile dimensions (704 matches RF-DETR Large)")
+    parser.add_argument("--tile-overlap", type=int, default=100, help="Tile overlap in pixels")
+    parser.add_argument("--max-edge", type=int, default=1920, help="Downscale frames larger than this before processing")
     return parser.parse_args()
 
 def log_failure(log_path, video_path, reason):
@@ -34,24 +43,49 @@ def log_failure(log_path, video_path, reason):
             w.writerow(["timestamp", "video_file", "reason"])
         w.writerow([datetime.now().isoformat(timespec="seconds"), str(video_path), reason])
 
-def process_video(video_path, predictor, conf_thresh, sample_sec):
-    """Returns a list of event dictionaries for a single video."""
+def predict_frame(img, predictor, conf_thresh, args):
+    """Handles max-edge downscaling and tiling for a single video frame."""
+    long_edge = max(img.shape[:2])
+    
+    if long_edge > args.max_edge:
+        scale = args.max_edge / long_edge
+        new_size = (max(1, int(img.shape[1] * scale)), max(1, int(img.shape[0] * scale)))
+        img = cv2.resize(img, new_size, interpolation=cv2.INTER_AREA)
+        long_edge = args.max_edge
+
+    def rtdetr_predict(arr):
+        # RF-DETR Inference returns sv.Detections natively
+        return predictor.predict(arr, threshold=conf_thresh)
+
+    use_tiles = False
+    if args.mode == "tile":
+        use_tiles = True
+    elif args.mode == "auto" and long_edge >= args.tile_threshold:
+        use_tiles = True
+
+    if use_tiles:
+        slicer = sv.InferenceSlicer(
+            callback=rtdetr_predict,
+            slice_wh=(args.tile_size, args.tile_size),
+            overlap_wh=(args.tile_overlap, args.tile_overlap),
+            overlap_filter=sv.OverlapFilter.NON_MAX_SUPPRESSION,
+        )
+        return slicer(img)
+    else:
+        return rtdetr_predict(img)
+
+def process_video(video_path, predictor, args):
     events = []
     
-    # Use `with` to ensure the file is closed even if decoding fails
     with av.open(video_path) as container:
         try:
             stream = container.streams.video[0]
         except Exception as e:
             raise ValueError(f"FFmpeg failed to find a video stream: {e}")
 
-        # Calculate how many frames to skip based on the video's FPS
         native_fps = float(stream.average_rate)
-        frames_to_skip = max(1, int(native_fps * sample_sec))
-        
-        # ByteTrack handles grouping the detections into events over time.
-        # frame_rate is set to 1 / sample_sec (e.g., 0.5 FPS). max(1, ...) prevents a divide-by-zero crash.
-        tracker = sv.ByteTrack(frame_rate=max(1, int(1.0 / sample_sec)))
+        frames_to_skip = max(1, int(native_fps * args.sample_sec))
+        tracker = sv.ByteTrack(frame_rate=max(1, int(1.0 / args.sample_sec)))
         
         active_tracks = {}
         frame_idx = 0
@@ -63,41 +97,31 @@ def process_video(video_path, predictor, conf_thresh, sample_sec):
                     continue
                 
                 img = frame.to_ndarray(format="bgr24")
-                timestamp_sec = float(frame.time) # Exact time in video
+                timestamp_sec = float(frame.time)
 
-                # Run TensorRT inference
-                detections = predictor.predict(img, threshold=conf_thresh)
-                
-                # Update tracker
+                detections = predict_frame(img, predictor, args.conf, args)
                 detections = tracker.update_with_detections(detections)
                 
-                if detections.tracker_id is None:
-                    frame_idx += 1
-                    continue
+                if detections.tracker_id is not None:
+                    for conf, cls_id, track_id in zip(detections.confidence, detections.class_id, detections.tracker_id):
+                        track_id = int(track_id)
+                        class_name = str(predictor.names[int(cls_id)])
 
-                for conf, cls_id, track_id in zip(
-                    detections.confidence, detections.class_id, detections.tracker_id
-                ):
-                    track_id = int(track_id)
-                    if track_id not in active_tracks:
-                        active_tracks[track_id] = {
-                            "class_name": str(predictor.names[int(cls_id)]),
-                            "start_time": timestamp_sec,
-                            "last_seen": timestamp_sec,
-                            "peak_conf": float(conf),
-                        }
-                    else:
-                        active_tracks[track_id]["last_seen"] = timestamp_sec
-                        active_tracks[track_id]["peak_conf"] = max(
-                            active_tracks[track_id]["peak_conf"], float(conf)
-                        )
+                        if track_id not in active_tracks:
+                            active_tracks[track_id] = {
+                                "class_name": class_name,
+                                "start_time": timestamp_sec,
+                                "last_seen": timestamp_sec,
+                                "peak_conf": float(conf),
+                            }
+                        else:
+                            active_tracks[track_id]["last_seen"] = timestamp_sec
+                            active_tracks[track_id]["peak_conf"] = max(active_tracks[track_id]["peak_conf"], float(conf))
 
                 frame_idx += 1
-
         except Exception as e:
             raise ValueError(f"Error during frame decoding: {e}")
 
-    # Format the final events
     for track_id, t in active_tracks.items():
         duration = t["last_seen"] - t["start_time"]
         events.append({
@@ -131,21 +155,17 @@ def main():
             if Path(f).suffix.lower() in VIDEO_EXTENSIONS:
                 all_videos.append(os.path.join(root, f))
     
-    print(f"--> Found {len(all_videos)} videos. Sampling 1 frame every {args.sample_sec}s.")
+    print(f"--> Found {len(all_videos)} videos. Mode: {args.mode}, Sample: {args.sample_sec}s")
 
-    # Set up the CSV writer
     file_exists = os.path.exists(CSV_OUT)
     csv_file = open(CSV_OUT, "a", newline="", encoding="utf-8")
-    writer = csv.DictWriter(csv_file, fieldnames=[
-        "video_file", "class_name", "start_time_sec", "end_time_sec", 
-        "duration_sec", "peak_confidence", "track_id"
-    ])
+    writer = csv.DictWriter(csv_file, fieldnames=["video_file", "class_name", "start_time_sec", "end_time_sec", "duration_sec", "peak_confidence", "track_id"])
     if not file_exists:
         writer.writeheader()
 
     for vid_path in tqdm(all_videos, desc="Processing Videos", unit="vid"):
         try:
-            events = process_video(vid_path, predictor, args.conf, args.sample_sec)
+            events = process_video(vid_path, predictor, args)
             for event in events:
                 writer.writerow(event)
             csv_file.flush()
@@ -155,8 +175,6 @@ def main():
 
     csv_file.close()
     print(f"\nAll done! Events saved to: {CSV_OUT}")
-    if os.path.exists(CSV_ERR):
-        print(f"Failures logged to: {CSV_ERR}")
 
 if __name__ == "__main__":
     sys.exit(main())
