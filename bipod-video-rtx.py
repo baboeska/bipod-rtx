@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+import os
+import sys
+import csv
+import argparse
+import av
+import supervision as sv
+from datetime import datetime
+from pathlib import Path
+from tqdm import tqdm
+from rfdetr import RFDETRInference
+
+MODEL_PATH = "~/rfdetr_trt_model/rfdetr-large_fp16.trt"
+DEFAULT_SOURCE = "~/Videos"
+DEFAULT_OUTPUT = "~/Video_Events"
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm"}
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog="bipod-video-rtx")
+    parser.add_argument("--input", "-i", default=DEFAULT_SOURCE)
+    parser.add_argument("--output", "-o", default=DEFAULT_OUTPUT)
+    parser.add_argument("--model", "-m", default=MODEL_PATH)
+    parser.add_argument("--conf", "-c", type=float, default=0.40)
+    parser.add_argument("--sample-sec", type=float, default=2.0, help="Process 1 frame every X seconds (default: 2.0)")
+    return parser.parse_args()
+
+def log_failure(log_path, video_path, reason):
+    p = Path(log_path)
+    new = not p.exists()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["timestamp", "video_file", "reason"])
+        w.writerow([datetime.now().isoformat(timespec="seconds"), str(video_path), reason])
+
+def process_video(video_path, predictor, conf_thresh, sample_sec):
+    """Returns a list of event dictionaries for a single video."""
+    events = []
+    
+    # Use `with` to ensure the file is closed even if decoding fails
+    with av.open(video_path) as container:
+        try:
+            stream = container.streams.video[0]
+        except Exception as e:
+            raise ValueError(f"FFmpeg failed to find a video stream: {e}")
+
+        # Calculate how many frames to skip based on the video's FPS
+        native_fps = float(stream.average_rate)
+        frames_to_skip = max(1, int(native_fps * sample_sec))
+        
+        # ByteTrack handles grouping the detections into events over time.
+        # frame_rate is set to 1 / sample_sec (e.g., 0.5 FPS). max(1, ...) prevents a divide-by-zero crash.
+        tracker = sv.ByteTrack(frame_rate=max(1, int(1.0 / sample_sec)))
+        
+        active_tracks = {}
+        frame_idx = 0
+
+        try:
+            for frame in container.decode(video=0):
+                if frame_idx % frames_to_skip != 0:
+                    frame_idx += 1
+                    continue
+                
+                img = frame.to_ndarray(format="bgr24")
+                timestamp_sec = float(frame.time) # Exact time in video
+
+                # Run TensorRT inference
+                detections = predictor.predict(img, threshold=conf_thresh)
+                
+                # Update tracker
+                detections = tracker.update_with_detections(detections)
+                
+                if detections.tracker_id is None:
+                    frame_idx += 1
+                    continue
+
+                for conf, cls_id, track_id in zip(
+                    detections.confidence, detections.class_id, detections.tracker_id
+                ):
+                    track_id = int(track_id)
+                    if track_id not in active_tracks:
+                        active_tracks[track_id] = {
+                            "class_name": str(predictor.names[int(cls_id)]),
+                            "start_time": timestamp_sec,
+                            "last_seen": timestamp_sec,
+                            "peak_conf": float(conf),
+                        }
+                    else:
+                        active_tracks[track_id]["last_seen"] = timestamp_sec
+                        active_tracks[track_id]["peak_conf"] = max(
+                            active_tracks[track_id]["peak_conf"], float(conf)
+                        )
+
+                frame_idx += 1
+
+        except Exception as e:
+            raise ValueError(f"Error during frame decoding: {e}")
+
+    # Format the final events
+    for track_id, t in active_tracks.items():
+        duration = t["last_seen"] - t["start_time"]
+        events.append({
+            "video_file": os.path.basename(video_path),
+            "class_name": t["class_name"],
+            "start_time_sec": round(t["start_time"], 2),
+            "end_time_sec": round(t["last_seen"], 2),
+            "duration_sec": round(duration, 2),
+            "peak_confidence": round(t["peak_conf"], 2),
+            "track_id": track_id,
+        })
+        
+    return events
+
+def main():
+    args = parse_args()
+    source_dir = os.path.abspath(os.path.expanduser(args.input))
+    output_root = os.path.abspath(os.path.expanduser(args.output))
+    
+    os.makedirs(output_root, exist_ok=True)
+    CSV_OUT = os.path.join(output_root, "events.csv")
+    CSV_ERR = os.path.join(output_root, "failures.csv")
+
+    print(f"--> Loading TensorRT engine: {args.model}")
+    predictor = RFDETRInference(os.path.abspath(os.path.expanduser(args.model)))
+
+    print(f"--> Scanning for videos in {source_dir}...")
+    all_videos = []
+    for root, _, files in os.walk(source_dir):
+        for f in files:
+            if Path(f).suffix.lower() in VIDEO_EXTENSIONS:
+                all_videos.append(os.path.join(root, f))
+    
+    print(f"--> Found {len(all_videos)} videos. Sampling 1 frame every {args.sample_sec}s.")
+
+    # Set up the CSV writer
+    file_exists = os.path.exists(CSV_OUT)
+    csv_file = open(CSV_OUT, "a", newline="", encoding="utf-8")
+    writer = csv.DictWriter(csv_file, fieldnames=[
+        "video_file", "class_name", "start_time_sec", "end_time_sec", 
+        "duration_sec", "peak_confidence", "track_id"
+    ])
+    if not file_exists:
+        writer.writeheader()
+
+    for vid_path in tqdm(all_videos, desc="Processing Videos", unit="vid"):
+        try:
+            events = process_video(vid_path, predictor, args.conf, args.sample_sec)
+            for event in events:
+                writer.writerow(event)
+            csv_file.flush()
+        except Exception as e:
+            print(f"\n[skip] {os.path.basename(vid_path)}: {e}", file=sys.stderr)
+            log_failure(CSV_ERR, vid_path, str(e))
+
+    csv_file.close()
+    print(f"\nAll done! Events saved to: {CSV_OUT}")
+    if os.path.exists(CSV_ERR):
+        print(f"Failures logged to: {CSV_ERR}")
+
+if __name__ == "__main__":
+    sys.exit(main())
