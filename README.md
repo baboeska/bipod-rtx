@@ -74,7 +74,7 @@ Example:
 
 ## Core dependencies
 
-    pip install tqdm opencv-python
+    pip install tqdm opencv-python av
 
     pip install "inference-models[trt10]"
 
