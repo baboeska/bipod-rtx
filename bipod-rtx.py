@@ -35,7 +35,8 @@ MODEL_PATH = "./rfdetr_trt_model/rfdetr-large_fp16.trt"
 
 
 DEFAULT_SOURCE = "~/Pictures"
-DEFAULT_OUTPUT = "~/Pictures_Sorted"
+#DEFAULT_SOURCE = "~/bus"
+DEFAULT_OUTPUT = "~/Picturez"
 DEFAULT_CONF = 0.40
 
 # If multiple classes are detected, the first matching class here wins.

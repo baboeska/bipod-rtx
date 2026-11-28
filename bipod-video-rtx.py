@@ -174,7 +174,12 @@ def predict_frame(img, predictor, conf_thresh, args):
         detections = slicer(img)
     else:
         detections = rtdetr_predict(img)
-        
+        print(type(detections))
+        print(dir(detections))
+
+        if hasattr(detections, "data"):
+            print(detections.data)
+
     return detections, img
 
 
@@ -267,9 +272,6 @@ def process_video(video_path, predictor, args, snapshot_dir):
                         continue
 
                     track_id = int(track_id)
-
-                    if track_id < 0:
-                        continue
 
                     class_name = str(class_name)
 
