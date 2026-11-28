@@ -8,41 +8,40 @@ Requires:
 Pass the TensorRT .trt engine to --model.
 Example:
     python processor_rfdeter.py -i ~/Pictures -o ~/Pictures_Sorted \
-        -m ~/rfdetr_trt_model/rfdetr-large_fp16.trt --conf 0.40
---mode resize (baseline), --mode tile --tile-threshold 0 (all tiled), --mode both --max-edge 4096
+        -m ~/rfdetr_trt_model/rfdetr-large_fp16.trt --conf 0.40 \
+        --mode both --max-edge 4096
 """
 
-import os
-import sys
-import shutil
 import argparse
+import csv
+import os
+import shutil
+import sys
+import time
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
 import cv2
 import supervision as sv
-import csv
-import time
-from datetime import datetime
 from PIL import Image, UnidentifiedImageError
-from collections import Counter
-from pathlib import Path
 from tqdm import tqdm
 from rfdetr import RFDETRInference
-MODEL_PATH = "./rfdetr_trt_model/rfdetr-large_fp16.trt"
-#MODEL_PATH = "./rfdetr_trt_model/rfdetr-medium_fp16.trt"
-
-
 
 # --- CONFIGURATION ---
-
-
+MODEL_PATH = "./rfdetr_trt_model/rfdetr-large_fp16.trt"
 DEFAULT_SOURCE = "~/Pictures"
 DEFAULT_OUTPUT = "~/Pictures_Sorted"
 DEFAULT_CONF = 0.40
+DEFAULT_MAX_BYTES = 50 * 1024 * 1024
+DEFAULT_MAX_PIXELS = 100_000_000
 
 # If multiple classes are detected, the first matching class here wins.
 PRIORITY = [
     "person", "car", "bus", "truck",
     "motorcycle", "bicycle", "train", "boat",
 ]
+PRIORITY_RANK = {name: idx for idx, name in enumerate(PRIORITY)}
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
@@ -74,26 +73,37 @@ def parse_args():
     )
     parser.add_argument(
         "--mode", choices=["resize", "tile", "both"], default="both",
-        help="resize: single-pass (default); tile: native-resolution tiles; "
-         "both: downscale to --max-edge then tile",
+        help="resize: single-pass; tile: tiled; "
+             "both: downscale to --max-edge then tile (default)",
     )
-    parser.add_argument("--tile-size", type=int, default=704,
-        help="tile dimensions in pixels (default: 704, matches RF-DETR Large)")
-    parser.add_argument("--tile-overlap", type=int, default=100,
-        help="tile overlap in pixels (default: 100)")
-    parser.add_argument("--max-edge", type=int, default=4096,
-        help="max long edge before tiling in 'both' mode (default: 4096)")
-    parser.add_argument("--tile-threshold", type=int, default=1000,
-        help="skip tiling below this long edge (default: 1000)")
+    parser.add_argument(
+        "--tile-size", type=int, default=704,
+        help="tile dimensions in pixels (default: 704, matches RF-DETR Large)",
+    )
+    parser.add_argument(
+        "--tile-overlap", type=int, default=100,
+        help="tile overlap in pixels (default: 100)",
+    )
+    parser.add_argument(
+        "--max-edge", type=int, default=4096,
+        help="max long edge before tiling in 'tile' and 'both' modes (default: 4096)",
+    )
+    parser.add_argument(
+        "--tile-threshold", type=int, default=1000,
+        help="skip tiling below this long edge (default: 1000)",
+    )
     return parser.parse_args()
 
 
 def pick_primary(detected):
     """Choose the highest-priority detected class."""
-    for class_name in PRIORITY:
-        if class_name in detected:
-            return class_name
-    return sorted(detected)[0]
+    if not detected:
+        return "empty_or_unknown"
+    return min(
+        detected,
+        key=lambda name: (PRIORITY_RANK.get(name, len(PRIORITY_RANK)), name),
+    )
+
 
 def log_failure(log_path, stage, img_path, reason):
     p = Path(log_path)
@@ -110,6 +120,7 @@ def log_failure(log_path, stage, img_path, reason):
             reason,
         ])
 
+
 def is_within(path, parent):
     """True when path is parent itself or is below parent."""
     try:
@@ -119,7 +130,7 @@ def is_within(path, parent):
         return False
 
 
-def make_destination(img_path, source_dir, output_root, target_folder):
+def make_destination(img_path, source_dir, target_folder):
     """Preserve subdirectories and disambiguate same-named files from different folders."""
     rel_path = os.path.relpath(img_path, source_dir)
     base_name = os.path.basename(img_path)
@@ -135,68 +146,95 @@ def make_destination(img_path, source_dir, output_root, target_folder):
     return os.path.join(target_folder, relative_parent, new_filename)
 
 
-Image.MAX_IMAGE_PIXELS = 100_000_000  # ~100 MP; PIL raises above this
+def resolve_unique_destination(dest_path):
+    if not os.path.exists(dest_path):
+        return dest_path
+    stem, ext = os.path.splitext(dest_path)
+    counter = 1
+    while os.path.exists(f"{stem}_{counter}{ext}"):
+        counter += 1
+    return f"{stem}_{counter}{ext}"
 
-def validate_image(path, max_bytes=50 * 1024 * 1024, max_pixels=100_000_000):
-    """Cheap pre-flight check. Returns (ok: bool, reason: str)."""
+
+Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_PIXELS
+
+
+def load_and_validate_image(path, max_bytes=DEFAULT_MAX_BYTES, max_pixels=DEFAULT_MAX_PIXELS):
+    """Validate size/dimensions and decode once with OpenCV."""
     p = Path(path)
     try:
         if not p.is_file():
-            return False, "not a regular file"
+            return None, "not a regular file"
         size = p.stat().st_size
         if size == 0:
-            return False, "empty file"
+            return None, "empty file"
         if size > max_bytes:
-            return False, f"file too large ({size / 1e6:.1f} MB)"
+            return None, f"file too large ({size / 1e6:.1f} MB)"
+
         with Image.open(p) as im:
             w, h = im.size
             if w <= 0 or h <= 0:
-                return False, f"bad dimensions {w}x{h}"
+                return None, f"bad dimensions {w}x{h}"
             if w * h > max_pixels:
-                return False, f"decompression bomb ({w}x{h})"
-            im.verify()
-        return True, "ok"
+                return None, f"decompression bomb ({w}x{h})"
+
+        img = cv2.imread(str(p))
+        if img is None or img.size == 0:
+            return None, "cv2.imread returned empty image"
+
+        h, w = img.shape[:2]
+        if w <= 0 or h <= 0 or w * h > max_pixels:
+            return None, f"invalid decoded dimensions ({w}x{h})"
+
+        return img, "ok"
     except Image.DecompressionBombError as e:
-        return False, f"decompression bomb: {e}"
+        return None, f"decompression bomb: {e}"
     except UnidentifiedImageError:
-        return False, "not a recognisable image"
+        return None, "not a recognisable image"
     except (OSError, ValueError, SyntaxError) as e:
-        return False, f"unreadable: {e}"
+        return None, f"unreadable: {e}"
 
 
-def detect_with_mode(predictor, image_path, conf_thresh, args):
-    img = cv2.imread(image_path)
-    if img is None:
-        raise ValueError("cv2.imread returned None")
+def clamp_long_edge(img, max_edge):
+    h, w = img.shape[:2]
+    long_edge = max(h, w)
+    if long_edge <= max_edge:
+        return img, long_edge
 
-    long_edge = max(img.shape[:2])
+    scale = max_edge / long_edge
+    new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
+    resized = cv2.resize(img, new_size, interpolation=cv2.INTER_AREA)
+    return resized, max(resized.shape[:2])
 
-    # NOTE: This function must be indented inside detect_with_mode
+
+def build_predictor_and_slicer(predictor, conf_thresh, tile_size, tile_overlap):
     def predict_rgb(arr):
         rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
         return predictor.predict(
             rgb,
             threshold=conf_thresh,
-            include_source_image=False
+            include_source_image=False,
         )
 
-    if args.mode == "resize" or long_edge < args.tile_threshold:
-        result = predict_rgb(img)
+    slicer = sv.InferenceSlicer(
+        callback=predict_rgb,
+        slice_wh=(tile_size, tile_size),
+        overlap_wh=(tile_overlap, tile_overlap),
+        overlap_filter=sv.OverlapFilter.NON_MAX_SUPPRESSION,
+    )
+    return predict_rgb, slicer
+
+
+def detect_from_image(img, conf_thresh, args, predict_rgb, slicer):
+    prepared_img = img
+    if args.mode in {"tile", "both"}:
+        prepared_img, long_edge = clamp_long_edge(img, args.max_edge)
     else:
-        if args.mode == "both" and long_edge > args.max_edge:
-            scale = args.max_edge / long_edge
-            new_size = (int(img.shape[1] * scale), int(img.shape[0] * scale))
-            img = cv2.resize(img, new_size, interpolation=cv2.INTER_AREA)
+        long_edge = max(img.shape[:2])
 
-        slicer = sv.InferenceSlicer(
-            callback=predict_rgb,
-            slice_wh=(args.tile_size, args.tile_size),
-            overlap_wh=(args.tile_overlap, args.tile_overlap),
-            overlap_filter=sv.OverlapFilter.NON_MAX_SUPPRESSION,
-        )
-        result = slicer(img)
+    use_tiles = args.mode in {"tile", "both"} and long_edge >= args.tile_threshold
+    result = slicer(prepared_img) if use_tiles else predict_rgb(prepared_img)
 
-    # Extract class names meeting the confidence threshold
     detected = set()
     if result is not None and result.data is not None and "class_name" in result.data:
         for name, conf in zip(result.data["class_name"], result.confidence):
@@ -205,13 +243,22 @@ def detect_with_mode(predictor, image_path, conf_thresh, args):
     return detected
 
 
-
 def main():
     args = parse_args()
+    if args.tile_size <= 0 or args.max_edge <= 0 or args.tile_threshold < 0:
+        print("Error: tile-size and max-edge must be positive; tile-threshold must be >= 0.", file=sys.stderr)
+        return 2
+    if not 0 <= args.tile_overlap < args.tile_size:
+        print("Error: tile-overlap must be >= 0 and smaller than tile-size.", file=sys.stderr)
+        return 2
+
     source_dir = os.path.abspath(os.path.expandvars(os.path.expanduser(args.input)))
     output_root = os.path.abspath(os.path.expandvars(os.path.expanduser(args.output)))
     model_path = os.path.abspath(os.path.expandvars(os.path.expanduser(args.model)))
 
+    if is_within(output_root, source_dir):
+        print("Error: output directory cannot contain the input directory or be the same directory.", file=sys.stderr)
+        return 2
     if not 0.0 <= args.conf <= 1.0:
         print("Error: --conf must be between 0.0 and 1.0.", file=sys.stderr)
         return 2
@@ -228,9 +275,16 @@ def main():
     except Exception as exc:
         print(f"Error: could not load TensorRT engine: {exc}", file=sys.stderr)
         return 1
+
+    predict_rgb, slicer = build_predictor_and_slicer(
+        predictor=predictor,
+        conf_thresh=args.conf,
+        tile_size=args.tile_size,
+        tile_overlap=args.tile_overlap,
+    )
+
     print(f"--> Scanning images in {source_dir}...")
     all_image_paths = []
-
     for root, dirs, files in os.walk(source_dir):
         dirs[:] = [
             directory for directory in dirs
@@ -245,33 +299,35 @@ def main():
 
     if not all_image_paths:
         return 0
+
     class_counts = Counter()
     last_update = time.time()
     if not args.dry_run:
         os.makedirs(output_root, exist_ok=True)
         os.makedirs(os.path.join(output_root, "empty_or_unknown"), exist_ok=True)
-    LOG_PATH = os.path.join(output_root, "failures.csv")
+    log_path = os.path.join(output_root, "failures.csv")
 
     pbar = tqdm(all_image_paths, desc="Processing Images", unit="img")
     for img_path in pbar:
         filename = os.path.basename(img_path)
 
-        ok, why = validate_image(img_path)
-        if not ok:
+        img, why = load_and_validate_image(img_path)
+        if img is None:
             print(f"\n[skip] {img_path}: {why}", file=sys.stderr)
-            log_failure(LOG_PATH, "validate", img_path, why)
+            log_failure(log_path, "validate", img_path, why)
             continue
 
         try:
-            detected_objects = detect_with_mode(
-                predictor=predictor,
-                image_path=img_path,
+            detected_objects = detect_from_image(
+                img=img,
                 conf_thresh=args.conf,
                 args=args,
+                predict_rgb=predict_rgb,
+                slicer=slicer,
             )
         except Exception as exc:
             print(f"\n[skip] {filename}: inference failed: {exc}", file=sys.stderr)
-            log_failure(LOG_PATH, "inference", img_path, str(exc))
+            log_failure(log_path, "inference", img_path, str(exc))
             continue
 
         if detected_objects:
@@ -282,17 +338,17 @@ def main():
             target_folder = os.path.join(output_root, "empty_or_unknown")
             class_counts["empty_or_unknown"] += 1
 
-        dest_path = make_destination(img_path, source_dir, output_root, target_folder)
+        dest_path = make_destination(img_path, source_dir, target_folder)
 
         if not args.dry_run:
             os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            dest_path = resolve_unique_destination(dest_path)
             try:
                 shutil.copy2(img_path, dest_path)
             except Exception as exc:
                 print(f"[copy-fail] {filename}: {exc}", file=sys.stderr)
-                log_failure(LOG_PATH, "copy", img_path, str(exc))
+                log_failure(log_path, "copy", img_path, str(exc))
 
-        # Update the progress bar text (throttled to every 0.5s)
         if time.time() - last_update > 0.5:
             top_classes = ", ".join(
                 f"{name}:{count}" for name, count in class_counts.most_common(3)
@@ -306,6 +362,7 @@ def main():
 
     print(f"\nAll done! Your files are in: {output_root}")
     return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())
