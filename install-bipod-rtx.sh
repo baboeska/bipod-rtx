@@ -38,7 +38,7 @@ pip install --upgrade pip
 # --- Step 3: Install Core Libraries and Dependencies ---
 echo "STEP 3: Installing core packages and TensorRT dependencies..."
 # Install standard packages
-pip install tqdm opencv-python supervision av
+pip install tqdm opencv-python supervision av trackers
 
 # Install specialized inference/tensorrt packages
 pip install "inference-models[trt10]"
