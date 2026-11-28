@@ -53,10 +53,11 @@ echo.
 echo STEP 3: Installing TensorRT support...
 
 pip install "inference-models[trt10]"
-pip install "rfdetr[tensorrt]"
+pip install "rfdetr[tensorrt]==1.12.0"
 
-REM Force known-good transformers version
+REM Match known-good Linux environment
 pip install --force-reinstall transformers==5.15.1
+pip install --force-reinstall pyDeprecate==0.14.0
 
 REM -------------------------------------------------
 REM Force exact PyTorch versions
@@ -80,9 +81,11 @@ echo.
 echo STEP 5: Verification
 
 python -c "import torch; print('Torch:',torch.__version__)"
-python -c "import torch; print('CUDA:',torch.cuda.is_available())"
 python -c "import transformers; print('Transformers:',transformers.__version__)"
 python -c "import rfdetr; print('RF-DETR OK')"
+if errorlevel 1 exit /b 1
+python -c "import torch; print('CUDA:',torch.cuda.is_available())"
+if errorlevel 1 exit /b 1
 
 REM -------------------------------------------------
 REM Export model
