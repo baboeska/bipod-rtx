@@ -36,9 +36,27 @@ DEFAULT_SAMPLE_SEC = 2.0
 
 # First matching class wins when choosing a video's primary classification.
 PRIORITY = [
-    "person", "car", "bus", "truck",
-    "motorcycle", "bicycle", "train", "boat",
-    "cow", "sheep", "horse", "bird", "dog", "cat"
+    # Humans first
+    "person",
+
+    # Animals
+    "dog",
+    "cat",
+    "bird",
+    "horse",
+    "sheep",
+    "cow",
+
+    # Vehicles
+    "motorcycle",
+    "bicycle",
+    "car",
+    "truck",
+    "bus",
+    "train",
+    "boat",
+
+    # Everything else
 ]
 
 VIDEO_EXTENSIONS = {
