@@ -137,6 +137,11 @@ def predict_frame(img, predictor, conf_thresh, args):
         detections = slicer(img)
     else:
         detections = rtdetr_predict(img)
+        print(type(detections))
+        print(dir(detections))
+
+        if hasattr(detections, "data"):
+            print(detections.data)
 
     return detections, img
 
@@ -195,7 +200,7 @@ def process_video(video_path, predictor, args, snapshot_dir):
                             continue
 
                         track_id = int(track_id)
-                        class_name = str(predictor.names[int(cls_id)])
+                        class_name = str(predictor.class_names[int(cls_id)])
                         conf_float = float(conf)
                         is_new_peak = False
 
@@ -338,6 +343,12 @@ def main():
 
     print(f"--> Loading TensorRT engine: {model_path}")
     predictor = RFDETRInference(model_path)
+    print(type(predictor))
+    print(dir(predictor))
+    print("Class names:")
+    print(predictor.class_names)
+    print(type(predictor.class_names))
+
 
     print(f"--> Scanning for videos in {source_dir}...")
     all_videos = []
