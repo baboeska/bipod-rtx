@@ -50,6 +50,8 @@ PRIORITY = [
     "bicycle",
     "train",
     "boat",
+    # Livestock and animals
+    "cow", "sheep", "horse", "bird", "dog", "cat",
 ]
 
 PRIORITY_RANK = {name: idx for idx, name in enumerate(PRIORITY)}
