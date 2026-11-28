@@ -221,6 +221,8 @@ camera1_track25_dog.jpg
 
 Snapshots are useful for quickly reviewing events without opening the source footage.
 
+(Note: A unique hash is added to the filename to prevent snapshots from different folders overwriting each other).
+
 ---
 
 ### failures.csv
