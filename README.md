@@ -65,7 +65,7 @@ Python 3.12    RF-DETR 1.12.0   Transformers 5.15.1   pyDeprecate 0.14.0   Torch
 
     sudo apt update && sudo apt upgrade -y
 
-    sudo apt install python3-pycuda 
+    sudo apt install python3-pycuda python3-venv -y
 
 ## Python environment
 
