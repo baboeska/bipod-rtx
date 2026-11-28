@@ -44,6 +44,8 @@ Example:
 - Python 3.10+
 - Experimental: NVIDIA TensorRT version currently targets Linux/WSL environments. Advanced users may be able to run it natively on Windows with Python 3.12.
 - `nvidia-smi` should show your GPU before you start
+  
+Python 3.12    RF-DETR 1.12.0   Transformers 5.15.1   pyDeprecate 0.14.0   Torch 2.5.1+cu121   Torchvision 0.20.1+cu121
 
 # Setup
 
