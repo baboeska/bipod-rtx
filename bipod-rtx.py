@@ -634,16 +634,6 @@ def main():
                 exist_ok=True,
             )
 
-            # Avoid repeatedly creating numbered copies.
-            if os.path.exists(dest_path):
-
-                print(
-                    f"[exists] Skipping existing destination: "
-                    f"{dest_path}"
-                )
-
-                continue
-
             # Resolve collisions safely if necessary.
             dest_path = resolve_unique_destination(
                 dest_path
