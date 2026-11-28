@@ -33,6 +33,8 @@ DEFAULT_SOURCE = "~/Videos"
 DEFAULT_OUTPUT = "~/Video_Events"
 DEFAULT_CONF = 0.40
 DEFAULT_SAMPLE_SEC = 2.0
+MAX_TRACKS_PER_VIDEO = 500
+
 
 # First matching class wins when choosing a video's primary classification.
 PRIORITY = [
@@ -223,6 +225,10 @@ def process_video(video_path, predictor, args, snapshot_dir):
                         is_new_peak = False
 
                         if track_id not in active_tracks:
+
+                            if len(active_tracks) >= MAX_TRACKS_PER_VIDEO:
+                                continue
+
                             active_tracks[track_id] = {
                                 "class_name": class_name,
                                 "start_time": timestamp_sec,
