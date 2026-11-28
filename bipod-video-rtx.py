@@ -174,12 +174,7 @@ def predict_frame(img, predictor, conf_thresh, args):
         detections = slicer(img)
     else:
         detections = rtdetr_predict(img)
-        print(type(detections))
-        print(dir(detections))
-
-        if hasattr(detections, "data"):
-            print(detections.data)
-
+        
     return detections, img
 
 
