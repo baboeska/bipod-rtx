@@ -34,7 +34,7 @@ DEFAULT_OUTPUT = "~/Video_Events"
 DEFAULT_CONF = 0.40
 DEFAULT_SAMPLE_SEC = 2.0
 MAX_TRACKS_PER_VIDEO = 500
-
+MAX_SNAPSHOTS_PER_VIDEO = 200
 
 # First matching class wins when choosing a video's primary classification.
 PRIORITY = [
@@ -60,6 +60,23 @@ PRIORITY = [
 
     # Everything else
 ]
+
+ALLOWED_CLASSES = {
+    "person",
+    "dog",
+    "cat",
+    "bird",
+    "horse",
+    "sheep",
+    "cow",
+    "car",
+    "truck",
+    "bus",
+    "motorcycle",
+    "bicycle",
+    "boat",
+    "train",
+}
 
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".mjpg"
@@ -170,125 +187,258 @@ def process_video(video_path, predictor, args, snapshot_dir):
     events = []
     video_basename = os.path.basename(video_path)
 
+    snapshot_count = 0
+    snapshot_limit_reached = False
+
     with av.open(video_path) as container:
+
         try:
             stream = container.streams.video[0]
         except Exception as exc:
-            raise ValueError(f"FFmpeg failed to find a video stream: {exc}")
+            raise ValueError(
+                f"FFmpeg failed to find a video stream: {exc}"
+            )
 
         if stream.average_rate is None:
-            raise ValueError("Could not determine the video's average frame rate")
+            raise ValueError(
+                "Could not determine the video's average frame rate"
+            )
 
         native_fps = float(stream.average_rate)
-        if native_fps <= 0:
-            raise ValueError(f"Invalid video frame rate: {native_fps}")
 
-        frames_to_skip = max(1, int(native_fps * args.sample_sec))
-        tracker = ByteTrackTracker(
-            frame_rate=max(1, int(1.0 / args.sample_sec))
+        if native_fps <= 0:
+            raise ValueError(
+                f"Invalid video frame rate: {native_fps}"
+            )
+
+        frames_to_skip = max(
+            1,
+            int(native_fps * args.sample_sec)
         )
 
-        # Track IDs are counted once per video.
+        tracker = ByteTrackTracker(
+            frame_rate=max(
+                1,
+                int(1.0 / args.sample_sec)
+            )
+        )
+
         active_tracks = {}
         frame_idx = 0
 
         try:
+
             for frame in container.decode(video=0):
+
                 if frame_idx % frames_to_skip != 0:
                     frame_idx += 1
                     continue
 
                 img = frame.to_ndarray(format="bgr24")
+
                 timestamp_sec = (
-                    float(frame.time) if frame.time is not None
+                    float(frame.time)
+                    if frame.time is not None
                     else frame_idx / native_fps
                 )
 
                 detections, proc_img = predict_frame(
-                    img, predictor, args.conf, args
+                    img,
+                    predictor,
+                    args.conf,
+                    args
                 )
+
                 detections = tracker.update(detections)
 
-                if detections.tracker_id is not None:
-                    for xyxy, conf, cls_id, track_id in zip(
-                        detections.xyxy,
-                        detections.confidence,
-                        detections.class_id,
-                        detections.tracker_id
-                    ):
-                        if cls_id is None or track_id is None:
+                if (
+                    detections.tracker_id is None
+                    or detections.data is None
+                    or "class_name" not in detections.data
+                ):
+                    frame_idx += 1
+                    continue
+
+                class_names = detections.data["class_name"]
+
+                for xyxy, conf, class_name, track_id in zip(
+                    detections.xyxy,
+                    detections.confidence,
+                    class_names,
+                    detections.tracker_id
+                ):
+
+                    if track_id is None:
+                        continue
+
+                    track_id = int(track_id)
+
+                    class_name = str(class_name)
+
+                    if class_name not in ALLOWED_CLASSES:
+                        continue
+
+                    conf_float = float(conf)
+                    is_new_peak = False
+
+                    if track_id not in active_tracks:
+
+                        if len(active_tracks) >= MAX_TRACKS_PER_VIDEO:
                             continue
 
-                        track_id = int(track_id)
-                        class_name = str(predictor.class_names[int(cls_id)])
-                        conf_float = float(conf)
-                        is_new_peak = False
+                        active_tracks[track_id] = {
+                            "class_name": class_name,
+                            "start_time": timestamp_sec,
+                            "last_seen": timestamp_sec,
+                            "peak_conf": conf_float,
+                            "snapshot_file": ""
+                        }
 
-                        if track_id not in active_tracks:
+                        is_new_peak = True
 
-                            if len(active_tracks) >= MAX_TRACKS_PER_VIDEO:
+                    else:
+
+                        active_tracks[track_id]["last_seen"] = (
+                            timestamp_sec
+                        )
+
+                        if (
+                            conf_float >
+                            active_tracks[track_id]["peak_conf"]
+                        ):
+                            active_tracks[track_id]["peak_conf"] = (
+                                conf_float
+                            )
+                            is_new_peak = True
+
+                    if is_new_peak:
+
+                        x1, y1, x2, y2 = map(
+                            int,
+                            xyxy
+                        )
+
+                        pad_x = int(
+                            (x2 - x1) * 0.1
+                        )
+
+                        pad_y = int(
+                            (y2 - y1) * 0.1
+                        )
+
+                        cx1 = max(
+                            0,
+                            x1 - pad_x
+                        )
+
+                        cy1 = max(
+                            0,
+                            y1 - pad_y
+                        )
+
+                        cx2 = min(
+                            proc_img.shape[1],
+                            x2 + pad_x
+                        )
+
+                        cy2 = min(
+                            proc_img.shape[0],
+                            y2 + pad_y
+                        )
+
+                        crop = proc_img[
+                            cy1:cy2,
+                            cx1:cx2
+                        ]
+
+                        if crop.size > 0:
+
+                            if (
+                                snapshot_count >=
+                                MAX_SNAPSHOTS_PER_VIDEO
+                            ):
+
+                                if not snapshot_limit_reached:
+                                    print(
+                                        f"[warn] "
+                                        f"{video_basename}: "
+                                        f"snapshot limit "
+                                        f"({MAX_SNAPSHOTS_PER_VIDEO}) "
+                                        f"reached"
+                                    )
+
+                                    snapshot_limit_reached = True
+
                                 continue
 
-                            active_tracks[track_id] = {
-                                "class_name": class_name,
-                                "start_time": timestamp_sec,
-                                "last_seen": timestamp_sec,
-                                "peak_conf": conf_float,
-                                "snapshot_file": ""
-                            }
-                            is_new_peak = True
-                        else:
-                            active_tracks[track_id]["last_seen"] = timestamp_sec
+                            snap_name = (
+                                f"{os.path.splitext(video_basename)[0]}"
+                                f"_track{track_id}"
+                                f"_{class_name}.jpg"
+                            )
 
-                            if conf_float > active_tracks[track_id]["peak_conf"]:
-                                active_tracks[track_id]["peak_conf"] = conf_float
-                                is_new_peak = True
+                            snap_path = os.path.join(
+                                snapshot_dir,
+                                snap_name
+                            )
 
-                        # Save the first snapshot, then replace it only on a better peak.
-                        if is_new_peak:
-                            x1, y1, x2, y2 = map(int, xyxy)
+                            if cv2.imwrite(
+                                snap_path,
+                                crop
+                            ):
+                                active_tracks[track_id][
+                                    "snapshot_file"
+                                ] = snap_name
 
-                            pad_x = int((x2 - x1) * 0.1)
-                            pad_y = int((y2 - y1) * 0.1)
-
-                            cx1 = max(0, x1 - pad_x)
-                            cy1 = max(0, y1 - pad_y)
-                            cx2 = min(proc_img.shape[1], x2 + pad_x)
-                            cy2 = min(proc_img.shape[0], y2 + pad_y)
-
-                            crop = proc_img[cy1:cy2, cx1:cx2]
-
-                            if crop.size > 0:
-                                snap_name = (
-                                    f"{os.path.splitext(video_basename)[0]}"
-                                    f"_track{track_id}_{class_name}.jpg"
-                                )
-                                snap_path = os.path.join(snapshot_dir, snap_name)
-
-                                if cv2.imwrite(snap_path, crop):
-                                    active_tracks[track_id]["snapshot_file"] = snap_name
+                                snapshot_count += 1
 
                 frame_idx += 1
 
         except Exception as exc:
-            raise ValueError(f"Error during frame decoding or inference: {exc}") from exc
+            raise ValueError(
+                f"Error during frame decoding or inference: {exc}"
+            ) from exc
 
     class_counts = Counter(
-        track["class_name"] for track in active_tracks.values()
+        track["class_name"]
+        for track in active_tracks.values()
     )
-    primary_class = pick_primary(set(class_counts))
-    total_objects = sum(class_counts.values())
+
+    primary_class = pick_primary(
+        set(class_counts)
+    )
+
+    total_objects = sum(
+        class_counts.values()
+    )
 
     for track_id, track in active_tracks.items():
-        duration = track["last_seen"] - track["start_time"]
+
+        duration = (
+            track["last_seen"]
+            - track["start_time"]
+        )
+
         events.append({
             "video_file": video_basename,
             "video_primary_class": primary_class,
             "class_name": track["class_name"],
-            "start_time_sec": round(track["start_time"], 2),
-            "end_time_sec": round(track["last_seen"], 2),
-            "duration_sec": round(duration, 2),
-            "peak_confidence": round(track["peak_conf"], 2),
+            "start_time_sec": round(
+                track["start_time"],
+                2
+            ),
+            "end_time_sec": round(
+                track["last_seen"],
+                2
+            ),
+            "duration_sec": round(
+                duration,
+                2
+            ),
+            "peak_confidence": round(
+                track["peak_conf"],
+                2
+            ),
             "track_id": track_id,
             "snapshot_file": track["snapshot_file"],
         })
