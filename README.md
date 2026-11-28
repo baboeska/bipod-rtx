@@ -8,6 +8,9 @@ Storage must be on WSL2's native Linux filesystem (not `/mnt/`) for full speed.
 Part of [AI BIPOD](https://github.com/baboeska/bipod) — see the hub for the
 OpenVINO, RKNN, and Raspberry Pi variants.
 
+Please see separate readme for bipod-video-rtx.py usage and installation instructions.
+
+
 Optional resize and tile and both, with custom threshold potential.
 
 ## Tiling (For High Resolution / Distant Objects)
