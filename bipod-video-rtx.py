@@ -273,6 +273,9 @@ def process_video(video_path, predictor, args, snapshot_dir):
 
                     track_id = int(track_id)
 
+                    if track_id < 0:
+                        continue
+
                     class_name = str(class_name)
 
                     if class_name not in ALLOWED_CLASSES:
