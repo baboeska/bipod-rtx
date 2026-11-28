@@ -26,8 +26,8 @@ from collections import Counter
 from pathlib import Path
 from tqdm import tqdm
 from rfdetr import RFDETRInference
-MODEL_PATH = "~/rfdetr_trt_model/rfdetr-large_fp16.trt"
-#MODEL_PATH = "~/rfdetr_trt_model/rfdetr-medium_fp16.trt"
+MODEL_PATH = "./rfdetr_trt_model/rfdetr-large_fp16.trt"
+#MODEL_PATH = "./rfdetr_trt_model/rfdetr-medium_fp16.trt"
 
 
 
