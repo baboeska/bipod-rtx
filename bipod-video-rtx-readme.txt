@@ -100,7 +100,7 @@ You must have:
 Required Python packages:
 
 ```bash
-pip install av supervision tqdm opencv-python trackers
+pip install av supervision tqdm opencv-python trackers rfdetr
 ```
 
 The TensorRT engine must already exist:
@@ -279,6 +279,8 @@ If a file fails:
 2. Verify the video can be played normally in VLC
 3. Confirm the TensorRT engine loads correctly
 4. Ensure NVIDIA drivers are installed and CUDA is available
+5. Ensure your system software is updated as appropriate, and you have correct software versions.
+6. Try re-running the installer and re-activating the virtual environment as this software is picky re versions.
 
 If all else fails:
 
