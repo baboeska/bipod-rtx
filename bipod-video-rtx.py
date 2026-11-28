@@ -7,7 +7,7 @@ Requires:
 
 Example:
     python bipod-video-rtx.py -i ~/Videos -o ~/Video_Events \
-        -m ~/rfdetr_trt_model/rfdetr-large_fp16.trt --sample-sec 2.0
+        -m ./rfdetr_trt_model/rfdetr-large_fp16.trt --sample-sec 2.0
 """
 
 import os
@@ -28,7 +28,7 @@ from rfdetr import RFDETRInference
 
 
 # --- CONFIGURATION ---
-MODEL_PATH = "~/rfdetr_trt_model/rfdetr-large_fp16.trt"
+MODEL_PATH = "./rfdetr_trt_model/rfdetr-large_fp16.trt"
 DEFAULT_SOURCE = "~/Videos"
 DEFAULT_OUTPUT = "~/Video_Events"
 DEFAULT_CONF = 0.40
