@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """
 Video event extractor using RF-DETR TensorRT.
@@ -15,6 +16,7 @@ import csv
 import json
 import os
 import sys
+import hashlib
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -26,39 +28,26 @@ from tqdm import tqdm
 from trackers import ByteTrackTracker
 from rfdetr import RFDETRInference
 
+
 # --- CONFIGURATION ---
+
 MODEL_PATH = "./rfdetr_trt_model/rfdetr-large_fp16.trt"
 DEFAULT_SOURCE = "~/Videos"
 DEFAULT_OUTPUT = "~/Video_Events"
 DEFAULT_CONF = 0.40
 DEFAULT_SAMPLE_SEC = 2.0
+
 MAX_TRACKS_PER_VIDEO = 500
 MAX_SNAPSHOTS_PER_VIDEO = 200
 
-# First matching class wins when choosing a video's primary classification.
 PRIORITY = [
-    # Humans first
     "person",
-
-    # Animals
-    "dog",
-    "cat",
-    "bird",
-    "horse",
-    "sheep",
-    "cow",
-
-    # Vehicles
-    "motorcycle",
-    "bicycle",
-    "car",
-    "truck",
-    "bus",
-    "train",
-    "boat",
+    "dog", "cat", "bird", "horse", "sheep", "cow",
+    "motorcycle", "bicycle", "car", "truck", "bus",
+    "train", "boat",
 ]
-PRIORITY_RANK = {name: idx for idx, name in enumerate(PRIORITY)}
 
+PRIORITY_RANK = {name: idx for idx, name in enumerate(PRIORITY)}
 ALLOWED_CLASSES = set(PRIORITY)
 
 VIDEO_EXTENSIONS = {
@@ -70,9 +59,13 @@ def pick_primary(detected):
     """Choose the highest-priority detected class."""
     if not detected:
         return "empty_or_unknown"
+
     return min(
         detected,
-        key=lambda name: (PRIORITY_RANK.get(name, len(PRIORITY_RANK)), name),
+        key=lambda name: (
+            PRIORITY_RANK.get(name, len(PRIORITY_RANK)),
+            name,
+        ),
     )
 
 
@@ -87,48 +80,69 @@ def is_within(path, parent):
 
 def parse_args():
     parser = argparse.ArgumentParser(prog="bipod-video-rtx")
+
     parser.add_argument("--input", "-i", default=DEFAULT_SOURCE)
     parser.add_argument("--output", "-o", default=DEFAULT_OUTPUT)
     parser.add_argument("--model", "-m", default=MODEL_PATH)
     parser.add_argument("--conf", "-c", type=float, default=DEFAULT_CONF)
+
     parser.add_argument(
-        "--sample-sec", type=float, default=DEFAULT_SAMPLE_SEC,
-        help="Process 1 frame every X seconds"
+        "--sample-sec",
+        type=float,
+        default=DEFAULT_SAMPLE_SEC,
+        help="Approximate interval between sampled frames",
     )
 
-    # Tiling / resizing flags.
     parser.add_argument(
-        "--mode", choices=["resize", "tile", "auto"], default="auto",
-        help="resize: fast; tile: slow/high accuracy; auto: resize small, tile large"
+        "--mode",
+        choices=["resize", "tile", "auto"],
+        default="auto",
+        help="resize: fast; tile: slower/high accuracy; auto: tile large frames",
     )
+
     parser.add_argument(
-        "--tile-threshold", type=int, default=1000,
-        help="Tile frames larger than this in auto mode"
+        "--tile-threshold",
+        type=int,
+        default=1000,
+        help="Tile frames whose longest edge is at least this size in auto mode",
     )
+
     parser.add_argument(
-        "--tile-size", type=int, default=704,
-        help="Tile dimensions (704 matches RF-DETR Large)"
+        "--tile-size",
+        type=int,
+        default=704,
+        help="Tile dimensions",
     )
+
     parser.add_argument(
-        "--tile-overlap", type=int, default=100,
-        help="Tile overlap in pixels"
+        "--tile-overlap",
+        type=int,
+        default=100,
+        help="Tile overlap in pixels",
     )
+
     parser.add_argument(
-        "--max-edge", type=int, default=1920,
-        help="Downscale frames larger than this before processing"
+        "--max-edge",
+        type=int,
+        default=1920,
+        help="Downscale frames larger than this before processing",
     )
+
     return parser.parse_args()
 
 
 def log_failure(log_path, video_path, reason):
     path = Path(log_path)
-    is_new = not path.exists()
+    is_new = not path.exists() or path.stat().st_size == 0
+
     path.parent.mkdir(parents=True, exist_ok=True)
 
     with path.open("a", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
+
         if is_new:
             writer.writerow(["timestamp", "video_file", "reason"])
+
         writer.writerow([
             datetime.now().isoformat(timespec="seconds"),
             str(video_path),
@@ -136,7 +150,9 @@ def log_failure(log_path, video_path, reason):
         ])
 
 
-def build_predictor_and_slicer(predictor, conf_thresh, tile_size, tile_overlap):
+def build_predictor_and_slicer(
+    predictor, conf_thresh, tile_size, tile_overlap
+):
     def rtdetr_predict_rgb(arr):
         rgb = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
         return predictor.predict(rgb, threshold=conf_thresh)
@@ -147,57 +163,98 @@ def build_predictor_and_slicer(predictor, conf_thresh, tile_size, tile_overlap):
         overlap_wh=(tile_overlap, tile_overlap),
         overlap_filter=sv.OverlapFilter.NON_MAX_SUPPRESSION,
     )
+
     return rtdetr_predict_rgb, slicer
 
 
 def predict_frame(img, args, rtdetr_predict_rgb, slicer):
-    """Apply max-edge downscaling and optional tiling; return detections and BGR image."""
+    """Apply resizing and optional tiling."""
     long_edge = max(img.shape[:2])
 
     if long_edge > args.max_edge:
         scale = args.max_edge / long_edge
+
         new_size = (
             max(1, int(img.shape[1] * scale)),
             max(1, int(img.shape[0] * scale)),
         )
-        img = cv2.resize(img, new_size, interpolation=cv2.INTER_AREA)
+
+        img = cv2.resize(
+            img,
+            new_size,
+            interpolation=cv2.INTER_AREA,
+        )
+
         long_edge = max(img.shape[:2])
 
     use_tiles = (
         args.mode == "tile"
-        or (args.mode == "auto" and long_edge >= args.tile_threshold)
+        or (
+            args.mode == "auto"
+            and long_edge >= args.tile_threshold
+        )
     )
 
-    if use_tiles:
-        detections = slicer(img)
-    else:
-        detections = rtdetr_predict_rgb(img)
+    detections = slicer(img) if use_tiles else rtdetr_predict_rgb(img)
 
     return detections, img
 
 
-def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
+def unique_video_prefix(video_rel):
+    """
+    Produce a unique, filesystem-safe prefix from a relative video path.
+    """
+    rel = Path(video_rel)
+
+    readable = "_".join(rel.with_suffix("").parts)
+    readable = "".join(
+        char if char.isalnum() or char in "-_" else "_"
+        for char in readable
+    )
+
+    digest = hashlib.sha1(
+        str(rel).encode("utf-8")
+    ).hexdigest()[:10]
+
+    return f"{readable}_{digest}"
+
+
+def process_video(
+    video_path,
+    video_rel,
+    args,
+    snapshot_dir,
+    rtdetr_predict_rgb,
+    slicer,
+):
     events = []
-    video_basename = os.path.basename(video_path)
+    video_prefix = unique_video_prefix(video_rel)
 
     snapshot_count = 0
     snapshot_limit_reached = False
 
     with av.open(video_path) as container:
-        try:
-            stream = container.streams.video[0]
-        except Exception as exc:
-            raise ValueError(f"FFmpeg failed to find a video stream: {exc}")
+
+        if not container.streams.video:
+            raise ValueError("No video stream found")
+
+        stream = container.streams.video[0]
 
         if stream.average_rate is None:
-            raise ValueError("Could not determine the video's average frame rate")
+            raise ValueError("Could not determine average frame rate")
 
         native_fps = float(stream.average_rate)
+
         if native_fps <= 0:
             raise ValueError(f"Invalid video frame rate: {native_fps}")
 
-        frames_to_skip = max(1, round(native_fps * args.sample_sec))
-        sampled_fps = max(1, round(native_fps / frames_to_skip))
+        frames_to_skip = max(
+            1,
+            round(native_fps * args.sample_sec),
+        )
+
+        sampled_fps = native_fps / frames_to_skip
+
         tracker = ByteTrackTracker(frame_rate=sampled_fps)
 
         active_tracks = {}
@@ -205,11 +262,13 @@ def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
 
         try:
             for frame in container.decode(video=0):
+
                 if frame_idx % frames_to_skip != 0:
                     frame_idx += 1
                     continue
 
                 img = frame.to_ndarray(format="bgr24")
+
                 timestamp_sec = (
                     float(frame.time)
                     if frame.time is not None
@@ -217,8 +276,12 @@ def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
                 )
 
                 detections, proc_img = predict_frame(
-                    img, args, rtdetr_predict_rgb, slicer
+                    img,
+                    args,
+                    rtdetr_predict_rgb,
+                    slicer,
                 )
+
                 detections = tracker.update(detections)
 
                 if (
@@ -237,6 +300,7 @@ def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
                     class_names,
                     detections.tracker_id,
                 ):
+
                     if track_id is None:
                         continue
 
@@ -247,9 +311,12 @@ def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
                         continue
 
                     conf_float = float(conf)
+
+                    is_new_track = track_id not in active_tracks
                     is_new_peak = False
 
-                    if track_id not in active_tracks:
+                    if is_new_track:
+
                         if len(active_tracks) >= MAX_TRACKS_PER_VIDEO:
                             continue
 
@@ -260,43 +327,77 @@ def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
                             "peak_conf": conf_float,
                             "snapshot_file": "",
                         }
+
                         is_new_peak = True
+
                     else:
-                        active_tracks[track_id]["last_seen"] = timestamp_sec
-                        if conf_float > active_tracks[track_id]["peak_conf"]:
-                            active_tracks[track_id]["peak_conf"] = conf_float
+
+                        track = active_tracks[track_id]
+                        track["last_seen"] = timestamp_sec
+
+                        if conf_float > track["peak_conf"]:
+                            track["peak_conf"] = conf_float
                             is_new_peak = True
 
-                    if is_new_peak:
-                        x1, y1, x2, y2 = map(int, xyxy)
-                        pad_x = int((x2 - x1) * 0.1)
-                        pad_y = int((y2 - y1) * 0.1)
+                    if not is_new_peak:
+                        continue
 
-                        cx1 = max(0, x1 - pad_x)
-                        cy1 = max(0, y1 - pad_y)
-                        cx2 = min(proc_img.shape[1], x2 + pad_x)
-                        cy2 = min(proc_img.shape[0], y2 + pad_y)
+                    x1, y1, x2, y2 = map(int, xyxy)
 
-                        crop = proc_img[cy1:cy2, cx1:cx2]
-                        if crop.size > 0:
-                            if snapshot_count >= MAX_SNAPSHOTS_PER_VIDEO:
-                                if not snapshot_limit_reached:
-                                    print(
-                                        f"[warn] {video_basename}: "
-                                        f"snapshot limit ({MAX_SNAPSHOTS_PER_VIDEO}) reached"
-                                    )
-                                    snapshot_limit_reached = True
-                                continue
+                    # Clamp coordinates and apply padding.
+                    pad_x = max(0, int((x2 - x1) * 0.1))
+                    pad_y = max(0, int((y2 - y1) * 0.1))
 
-                            snap_name = (
-                                f"{os.path.splitext(video_basename)[0]}"
-                                f"_track{track_id}_{class_name}.jpg"
-                            )
-                            snap_path = os.path.join(snapshot_dir, snap_name)
+                    cx1 = max(0, x1 - pad_x)
+                    cy1 = max(0, y1 - pad_y)
+                    cx2 = min(proc_img.shape[1], x2 + pad_x)
+                    cy2 = min(proc_img.shape[0], y2 + pad_y)
 
-                            if cv2.imwrite(snap_path, crop):
-                                active_tracks[track_id]["snapshot_file"] = snap_name
-                                snapshot_count += 1
+                    if cx2 <= cx1 or cy2 <= cy1:
+                        continue
+
+                    crop = proc_img[cy1:cy2, cx1:cx2]
+
+                    if crop.size == 0:
+                        continue
+
+                    track = active_tracks[track_id]
+
+                    # Existing snapshot gets updated in place.
+                    # Only new tracks consume the snapshot quota.
+                    has_snapshot = bool(track["snapshot_file"])
+
+                    if not has_snapshot:
+
+                        if snapshot_count >= MAX_SNAPSHOTS_PER_VIDEO:
+
+                            if not snapshot_limit_reached:
+                                print(
+                                    f"[warn] {video_rel}: "
+                                    f"snapshot limit "
+                                    f"({MAX_SNAPSHOTS_PER_VIDEO}) reached"
+                                )
+
+                                snapshot_limit_reached = True
+
+                            continue
+
+                    snap_name = (
+                        f"{video_prefix}_track{track_id}_"
+                        f"{class_name}.jpg"
+                    )
+
+                    snap_path = os.path.join(
+                        snapshot_dir,
+                        snap_name,
+                    )
+
+                    if cv2.imwrite(snap_path, crop):
+
+                        track["snapshot_file"] = snap_name
+
+                        if not has_snapshot:
+                            snapshot_count += 1
 
                 frame_idx += 1
 
@@ -314,9 +415,14 @@ def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
     total_objects = sum(class_counts.values())
 
     for track_id, track in active_tracks.items():
-        duration = track["last_seen"] - track["start_time"]
+
+        duration = max(
+            0.0,
+            track["last_seen"] - track["start_time"],
+        )
+
         events.append({
-            "video_file": video_basename,
+            "video_file": video_rel,
             "video_primary_class": primary_class,
             "class_name": track["class_name"],
             "start_time_sec": round(track["start_time"], 2),
@@ -328,7 +434,7 @@ def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
         })
 
     summary = {
-        "video_file": video_basename,
+        "video_file": video_rel,
         "primary_class": primary_class,
         "total_unique_objects": total_objects,
         "class_counts": dict(class_counts),
@@ -339,31 +445,52 @@ def process_video(video_path, args, snapshot_dir, rtdetr_predict_rgb, slicer):
 
 def open_compatible_csv(output_dir, filename, fieldnames):
     """
-    Append to a CSV with a matching header.
-    If an older file has a different schema, preserve it and use a new filename.
+    Append to a matching CSV schema.
+    Preserve older incompatible CSVs and use a new filename.
     """
     path = os.path.join(output_dir, filename)
 
     if os.path.exists(path) and os.path.getsize(path) > 0:
-        with open(path, "r", newline="", encoding="utf-8") as existing_file:
-            existing_header = next(csv.reader(existing_file), [])
+
+        with open(path, "r", newline="", encoding="utf-8") as file:
+            existing_header = next(csv.reader(file), [])
 
         if existing_header != fieldnames:
+
             stem, extension = os.path.splitext(filename)
-            path = os.path.join(output_dir, f"{stem}_enhanced{extension}")
+
+            path = os.path.join(
+                output_dir,
+                f"{stem}_enhanced{extension}",
+            )
 
             if os.path.exists(path) and os.path.getsize(path) > 0:
-                with open(path, "r", newline="", encoding="utf-8") as existing_file:
-                    enhanced_header = next(csv.reader(existing_file), [])
+
+                with open(
+                    path, "r", newline="", encoding="utf-8"
+                ) as file:
+
+                    enhanced_header = next(csv.reader(file), [])
+
                 if enhanced_header != fieldnames:
                     raise ValueError(
-                        f"{path} exists but has an incompatible CSV header. "
-                        "Please rename it or choose another output directory."
+                        f"{path} exists with an incompatible header. "
+                        "Rename it or choose another output directory."
                     )
 
     file_exists = os.path.exists(path) and os.path.getsize(path) > 0
-    file_handle = open(path, "a", newline="", encoding="utf-8")
-    writer = csv.DictWriter(file_handle, fieldnames=fieldnames)
+
+    file_handle = open(
+        path,
+        "a",
+        newline="",
+        encoding="utf-8",
+    )
+
+    writer = csv.DictWriter(
+        file_handle,
+        fieldnames=fieldnames,
+    )
 
     if not file_exists:
         writer.writeheader()
@@ -374,112 +501,236 @@ def open_compatible_csv(output_dir, filename, fieldnames):
 def main():
     args = parse_args()
 
+    # --- VALIDATION ---
+
     if args.sample_sec <= 0:
-        print("Error: --sample-sec must be greater than zero.", file=sys.stderr)
-        return 2
-    if args.conf < 0 or args.conf > 1:
-        print("Error: --conf must be between 0 and 1.", file=sys.stderr)
-        return 2
-    if args.max_edge <= 0 or args.tile_size <= 0:
-        print("Error: --max-edge and --tile-size must be greater than zero.", file=sys.stderr)
-        return 2
-    if args.tile_overlap < 0 or args.tile_overlap >= args.tile_size:
-        print("Error: --tile-overlap must be >= 0 and smaller than --tile-size.", file=sys.stderr)
+        print(
+            "Error: --sample-sec must be greater than zero.",
+            file=sys.stderr,
+        )
         return 2
 
-    cumulative_counts = Counter()
-    source_dir = os.path.abspath(os.path.expanduser(args.input))
-    output_root = os.path.abspath(os.path.expanduser(args.output))
-    model_path = os.path.abspath(os.path.expanduser(args.model))
+    if not 0 <= args.conf <= 1:
+        print(
+            "Error: --conf must be between 0 and 1.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.max_edge <= 0:
+        print("Error: --max-edge must be positive.", file=sys.stderr)
+        return 2
+
+    if args.tile_size <= 0:
+        print("Error: --tile-size must be positive.", file=sys.stderr)
+        return 2
+
+    if args.tile_threshold <= 0:
+        print(
+            "Error: --tile-threshold must be positive.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if (
+        args.tile_overlap < 0
+        or args.tile_overlap >= args.tile_size
+    ):
+        print(
+            "Error: --tile-overlap must be >= 0 and "
+            "smaller than --tile-size.",
+            file=sys.stderr,
+        )
+        return 2
+
+    source_dir = os.path.abspath(
+        os.path.expanduser(args.input)
+    )
+
+    output_root = os.path.abspath(
+        os.path.expanduser(args.output)
+    )
+
+    model_path = os.path.abspath(
+        os.path.expanduser(args.model)
+    )
 
     if is_within(output_root, source_dir):
-        print("Error: output directory cannot contain the input directory or be the same directory.", file=sys.stderr)
+        print(
+            "Error: output directory cannot be inside "
+            "the input directory.",
+            file=sys.stderr,
+        )
         return 2
+
     if not os.path.isdir(source_dir):
-        print(f"Error: input directory does not exist: {source_dir}", file=sys.stderr)
+        print(
+            f"Error: input directory does not exist: {source_dir}",
+            file=sys.stderr,
+        )
         return 2
+
     if not os.path.isfile(model_path):
-        print(f"Error: TensorRT engine not found: {model_path}", file=sys.stderr)
+        print(
+            f"Error: TensorRT engine not found: {model_path}",
+            file=sys.stderr,
+        )
         return 1
 
+    # --- LOAD MODEL ---
+
     print(f"--> Loading TensorRT engine: {model_path}")
+
     try:
         predictor = RFDETRInference(model_path)
+
     except Exception as exc:
-        print(f"Error: could not load TensorRT engine: {exc}", file=sys.stderr)
+        print(
+            f"Error: could not load TensorRT engine: {exc}",
+            file=sys.stderr,
+        )
         return 1
 
     rtdetr_predict_rgb, slicer = build_predictor_and_slicer(
-        predictor=predictor,
-        conf_thresh=args.conf,
-        tile_size=args.tile_size,
-        tile_overlap=args.tile_overlap,
+        predictor,
+        args.conf,
+        args.tile_size,
+        args.tile_overlap,
     )
 
+    # --- SCAN INPUT ---
+
     print(f"--> Scanning for videos in {source_dir}...")
+
     all_videos = []
+
     for root, dirs, files in os.walk(source_dir):
+
         dirs[:] = [
-            directory for directory in dirs
-            if not is_within(os.path.join(root, directory), output_root)
+            directory
+            for directory in dirs
+            if not is_within(
+                os.path.join(root, directory),
+                output_root,
+            )
         ]
+
         for filename in files:
+
             if Path(filename).suffix.lower() in VIDEO_EXTENSIONS:
-                all_videos.append(os.path.join(root, filename))
+                all_videos.append(
+                    os.path.join(root, filename)
+                )
 
     all_videos.sort()
+
     print(
         f"--> Found {len(all_videos)} videos. "
         f"Mode: {args.mode}, Sample: {args.sample_sec}s"
     )
 
+    # --- OUTPUT ---
+
     os.makedirs(output_root, exist_ok=True)
-    snapshot_dir = os.path.join(output_root, "snapshots")
+
+    snapshot_dir = os.path.join(
+        output_root,
+        "snapshots",
+    )
+
     os.makedirs(snapshot_dir, exist_ok=True)
 
     event_fields = [
-        "video_file", "video_primary_class", "class_name",
-        "start_time_sec", "end_time_sec", "duration_sec",
-        "peak_confidence", "track_id", "snapshot_file",
+        "video_file",
+        "video_primary_class",
+        "class_name",
+        "start_time_sec",
+        "end_time_sec",
+        "duration_sec",
+        "peak_confidence",
+        "track_id",
+        "snapshot_file",
     ]
+
     summary_fields = [
-        "video_file", "primary_class",
-        "total_unique_objects", "class_counts",
+        "video_file",
+        "primary_class",
+        "total_unique_objects",
+        "class_counts",
     ]
 
     csv_file, writer, csv_out = open_compatible_csv(
-        output_root, "events.csv", event_fields
+        output_root,
+        "events.csv",
+        event_fields,
     )
+
     summary_file, summary_writer, csv_sum = open_compatible_csv(
-        output_root, "video_summary.csv", summary_fields
+        output_root,
+        "video_summary.csv",
+        summary_fields,
     )
-    csv_err = os.path.join(output_root, "failures.csv")
+
+    csv_err = os.path.join(
+        output_root,
+        "failures.csv",
+    )
+
+    cumulative_counts = Counter()
 
     try:
-        pbar = tqdm(all_videos, desc="Processing Videos", unit="vid")
+
+        pbar = tqdm(
+            all_videos,
+            desc="Processing Videos",
+            unit="vid",
+        )
 
         for vid_path in pbar:
+
+            video_rel = os.path.relpath(
+                vid_path,
+                source_dir,
+            )
+
             try:
+
                 events, summary = process_video(
-                    vid_path, args, snapshot_dir, rtdetr_predict_rgb, slicer
+                    vid_path,
+                    video_rel,
+                    args,
+                    snapshot_dir,
+                    rtdetr_predict_rgb,
+                    slicer,
                 )
 
                 for event in events:
                     writer.writerow(event)
+
                 csv_file.flush()
 
                 summary_writer.writerow({
                     "video_file": summary["video_file"],
                     "primary_class": summary["primary_class"],
-                    "total_unique_objects": summary["total_unique_objects"],
+                    "total_unique_objects": summary[
+                        "total_unique_objects"
+                    ],
                     "class_counts": json.dumps(
-                        summary["class_counts"], sort_keys=True
+                        summary["class_counts"],
+                        sort_keys=True,
                     ),
                 })
+
                 summary_file.flush()
 
-                cumulative_counts.update(summary["class_counts"])
-                running_total = sum(cumulative_counts.values())
+                cumulative_counts.update(
+                    summary["class_counts"]
+                )
+
+                running_total = sum(
+                    cumulative_counts.values()
+                )
+
                 running_text = ", ".join(
                     f"{name}:{count}"
                     for name, count in cumulative_counts.most_common()
@@ -492,11 +743,25 @@ def main():
                 )
 
             except Exception as exc:
+
                 print(
-                    f"\n[skip] {os.path.basename(vid_path)}: {exc}",
+                    f"\n[skip] {video_rel}: {exc}",
                     file=sys.stderr,
                 )
-                log_failure(csv_err, vid_path, str(exc))
+
+                try:
+                    log_failure(
+                        csv_err,
+                        video_rel,
+                        str(exc),
+                    )
+
+                except Exception as log_exc:
+                    print(
+                        f"[error] Could not write failure log: "
+                        f"{log_exc}",
+                        file=sys.stderr,
+                    )
 
     finally:
         csv_file.close()
@@ -505,6 +770,7 @@ def main():
     print(f"\nAll done! Events saved to: {csv_out}")
     print(f"Video summaries saved to: {csv_sum}")
     print(f"Snapshots saved to: {snapshot_dir}")
+
     return 0
 
 
