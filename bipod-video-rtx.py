@@ -517,11 +517,6 @@ def main():
 
     print(f"--> Loading TensorRT engine: {model_path}")
     predictor = RFDETRInference(model_path)
-    print(type(predictor))
-    print(dir(predictor))
-    print("Class names:")
-    print(predictor.class_names)
-    print(type(predictor.class_names))
 
 
     print(f"--> Scanning for videos in {source_dir}...")
