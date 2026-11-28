@@ -6,6 +6,8 @@ AI Bipod for Video scans entire video archives and creates a searchable event da
 
 Instead of watching hours of footage, Bipod identifies what appeared in each video, when it appeared, how long it remained visible, and saves representative snapshots for rapid review.
 
+Work in progress, enjoy this beta that might work for you :)
+
 Designed for:
 
 - MiBee camera archives
