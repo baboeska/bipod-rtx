@@ -226,6 +226,7 @@ def process_video(
     snapshot_dir,
     rtdetr_predict_rgb,
     slicer,
+    class_names,
 ):
     events = []
     video_prefix = unique_video_prefix(video_rel)
@@ -282,22 +283,18 @@ def process_video(
                     slicer,
                 )
 
+                # Only call update ONCE
                 detections = tracker.update(detections)
 
-                if (
-                    detections.tracker_id is None
-                    or detections.data is None
-                    or "class_name" not in detections.data
-                ):
+                # Check for tracker IDs and class IDs instead of the stripped .data dict
+                if detections.tracker_id is None or detections.class_id is None:
                     frame_idx += 1
                     continue
 
-                class_names = detections.data["class_name"]
-
-                for xyxy, conf, class_name, track_id in zip(
+                for xyxy, conf, cls_id, track_id in zip(
                     detections.xyxy,
                     detections.confidence,
-                    class_names,
+                    detections.class_id,
                     detections.tracker_id,
                 ):
 
@@ -305,8 +302,13 @@ def process_video(
                         continue
 
                     track_id = int(track_id)
-                    class_name = str(class_name)
-
+                    cls_idx = int(cls_id)
+                    
+                    # Safely handle both list and dict formats for class names
+                    if isinstance(class_names, dict):
+                        class_name = str(class_names.get(cls_idx, str(cls_idx)))
+                    else:
+                        class_name = str(class_names[cls_idx])
                     if class_name not in ALLOWED_CLASSES:
                         continue
 
@@ -702,6 +704,7 @@ def main():
                     snapshot_dir,
                     rtdetr_predict_rgb,
                     slicer,
+                    predictor.names,
                 )
 
                 for event in events:
