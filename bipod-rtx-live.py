@@ -1988,7 +1988,7 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Bipod Live v4.20 supervised event recorder")
-    parser.add_argument("-c", "--config", default="bipod-ov-live-config.yaml")
+    parser.add_argument("-c", "--config", default="bipod-rtx-live-config.yaml")
     parser.add_argument("--check-config", action="store_true", help="validate config and model path then exit")
     parser.add_argument("--self-test", action="store_true", help="run built-in reliability self-tests then exit")
     parser.add_argument("--version", action="version", version=f"Bipod Live {VERSION}")
