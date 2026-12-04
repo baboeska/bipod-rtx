@@ -229,6 +229,63 @@ def unique_video_prefix(video_rel):
 
     return f"{readable}_{digest}"
 
+def recover_partial_mp4(partial_path, all_videos, temp_dir):
+    """
+    Attempt to rebuild the missing moov atom of a stale .partial.mp4
+    using untrunc and a healthy reference video from the same camera.
+    Returns the path to the repaired temporary MP4, or None if unavailable.
+    """
+    # Skip if modified in the last 30s (likely still being recorded)
+    try:
+        if time.time() - os.path.getmtime(partial_path) < 30:
+            return None
+    except OSError:
+        return None
+
+    if shutil.which("untrunc") is None:
+        return None
+
+    partial_name = os.path.basename(partial_path)
+    # Extract camera prefix e.g. 'cam_40_' from 'cam_40_20261204_...'
+    parts = partial_name.split("_")
+    cam_prefix = "_".join(parts[:2]) + "_" if len(parts) >= 2 else ""
+
+    # Prefer a healthy video from the exact same camera and directory
+    parent_dir = os.path.dirname(partial_path)
+    candidates = [
+        v for v in all_videos
+        if not v.endswith(".partial.mp4")
+        and os.path.basename(v).startswith(cam_prefix)
+    ]
+
+    if not candidates:
+        return None
+
+    # Sort so videos in the same directory come first
+    candidates.sort(key=lambda v: os.path.dirname(v) != parent_dir)
+    reference_vid = candidates[0]
+
+    # Copy partial file into temp_dir so untrunc writes its output there
+    temp_partial = os.path.join(temp_dir, partial_name)
+    shutil.copy2(partial_path, temp_partial)
+
+    try:
+        subprocess.run(
+            ["untrunc", reference_vid, temp_partial],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=60,
+        )
+    except Exception:
+        return None
+
+    # untrunc outputs <filename>_fixed.mp4 next to the input file
+    fixed_path = f"{temp_partial}_fixed.mp4"
+    if os.path.isfile(fixed_path) and os.path.getsize(fixed_path) > 0:
+        return fixed_path
+
+    return None
 
 def process_video(
     video_path,
