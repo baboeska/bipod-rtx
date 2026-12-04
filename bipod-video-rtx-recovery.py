@@ -797,7 +797,6 @@ def main():
             desc="Processing Videos",
             unit="vid",
         )
-
         for vid_path in pbar:
 
             video_rel = os.path.relpath(
@@ -805,10 +804,25 @@ def main():
                 source_dir,
             )
 
+            target_vid_path = vid_path
+            temp_recovery_dir = None
+
             try:
+                if vid_path.endswith(".partial.mp4"):
+                    temp_recovery_dir = tempfile.mkdtemp(prefix="bipod_recover_")
+                    recovered = recover_partial_mp4(
+                        vid_path,
+                        all_videos,
+                        temp_recovery_dir,
+                    )
+                    if recovered is None:
+                        raise ValueError(
+                            "Incomplete .partial.mp4 (actively recording or untrunc recovery failed)"
+                        )
+                    target_vid_path = recovered
 
                 events, summary = process_video(
-                    vid_path,
+                    target_vid_path,
                     video_rel,
                     args,
                     snapshot_dir,
@@ -874,6 +888,11 @@ def main():
                         f"{log_exc}",
                         file=sys.stderr,
                     )
+
+            finally:
+                if temp_recovery_dir and os.path.isdir(temp_recovery_dir):
+                    shutil.rmtree(temp_recovery_dir, ignore_errors=True)
+
 
     finally:
         if csv_file is not None:
