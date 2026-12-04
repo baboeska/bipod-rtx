@@ -3,17 +3,25 @@
 # (e.g. AMD Ryzen 5 4650U, 8 GB RAM, OpenVINO CPU inference).
 
 cameras:
-  cam_front:
-    source: "http://192.168.2.10:81/stream"
+  cam_10:
+    source: "http://192.168.50.10:81/stream"
     # Optional per-camera overrides:
     # confidence: 0.45
     # interval: 1.5
     # tile_size: 640
     # classes: ["person", "car", "dog"]
 
-  cam_back:
-    source: "http://192.168.2.20:81/stream"
+  cam_20:
+    source: "http://192.168.50.20:81/stream"
+  
+  cam_30:
+    source: "http://192.168.50.30:81/stream"
 
+  cam_40:
+    source: "http://192.168.50.40:81/stream"
+
+  cam_50:
+    source: "http://192.168.50.50:81/stream"
 capture:
   open_timeout_ms: 10000
   read_timeout_ms: 10000
@@ -30,8 +38,8 @@ reconnection:
 detection:
   model: ./rfdetr_trt_model/rfdetr-large_fp16.trt
   confidence: 0.40
-  interval: 1.0
-  tile_size: 640
+  interval: 0.5
+  tile_size: 704
   tile_overlap: 128
 
 
@@ -98,3 +106,11 @@ logging:
   level: "INFO"
   max_bytes: 10000000
   backup_count: 5
+
+meshtastic:
+  enabled: false
+  port: ""
+  channel_index: 0
+  classes: ["person"]
+  cooldown_seconds: 60
+  prefix: "Bipod"
