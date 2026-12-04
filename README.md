@@ -13,7 +13,7 @@ The goal is simple:
 
 ## Included Applications
 
-### 📷 Bipod Images (`bipod-rtx.py`)
+### 📷 Bipod Images (`bipod-rtx-images.py`)
 Batch image processing with automatic object-based sorting.
 
 Bipod Images scans large photo libraries, detects objects with RF-DETR TensorRT, and copies images into organized folders based on the highest-priority detected class.
