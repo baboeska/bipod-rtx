@@ -30,6 +30,11 @@ from rfdetr.assets.coco_classes import COCO_CLASSES
 from tqdm import tqdm
 from trackers import ByteTrackTracker
 
+import shutil
+import subprocess
+import tempfile
+import time
+
 
 # --- CONFIGURATION ---
 
