@@ -274,3 +274,12 @@ In `bipod-rtx.py` and `bipod-rtx-video.py`, files and videos are classified by t
 **Apache 2.0** — Do good things, share and share alike. Provided without warranty; work in progress.
 
 Many thanks to **Roboflow (RF-DETR & Supervision)**, **NVIDIA TensorRT**, **ByteTrack**, **DeepSeek**, **Copilot**, **ChatGPT**, **Gemini**, **Gemma**, and **Google Search AI**.
+
+
+---
+
+# Disclaimer
+
+This software is provided as-is without warranty.
+
+Users are responsible for complying with all local laws, regulations, privacy requirements and surveillance legislation applicable in their jurisdiction.
