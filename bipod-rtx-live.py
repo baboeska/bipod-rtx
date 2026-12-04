@@ -1646,6 +1646,8 @@ class Supervisor:
                     self.track_ledger.finalize_camera(name, status)
                     LOG.warning("Camera %s status=%s detail=%s", name, status, detail)
                 else:
+                    if status in ("connecting", "connected"):
+                        self.camera_started_at[name] = time.monotonic()
                     LOG.info("Camera %s status=%s %s", name, status, detail)
     def _drain_inference(self) -> None:
         if self.inference_output is None:
