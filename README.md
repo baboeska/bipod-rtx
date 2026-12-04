@@ -1,3 +1,4 @@
+<img width="832" height="448" alt="bipodlogo" src="https://github.com/user-attachments/assets/f8055a42-7422-494b-99c2-928745becdde" />
 # BIPOD-RTX
 **High-Speed NVIDIA TensorRT Computer Vision Tools**
 
@@ -22,6 +23,7 @@ Bipod Images scans large photo libraries, detects objects with RF-DETR TensorRT,
 - Security camera image archives
 - Time-lapse photography
 - Wildlife and trail camera collections
+- <img width="135" height="69" alt="cam_10_20261204_190424_7f8967ce768e_9c683277fb_track-1_bird" src="https://github.com/user-attachments/assets/62d0de45-b781-42b0-891a-5c3941d35186" /><img width="140" height="85" alt="cam_10_20261204_191153_38e36c00ba49_fd66c77ab1_track1_bird" src="https://github.com/user-attachments/assets/1249f14f-3f8f-46c3-a070-e8890b8ffbc7" />
 - MotionEye image events
 - Large photo libraries requiring categorization
 
@@ -29,8 +31,11 @@ Bipod Images scans large photo libraries, detects objects with RF-DETR TensorRT,
 - RF-DETR Large object detection (TensorRT FP16/FP32 accelerated)
 - Intelligent `resize`, `tile`, and `both` processing modes
 - Automatic priority-based folder sorting
+- <img width="1353" height="441" alt="picturefolders" src="https://github.com/user-attachments/assets/148c785e-c51b-44e0-a555-85fd2d24c022" />
 - Duplicate filename protection & `--dry-run` preview mode
 - Detailed summary reporting & `failures.csv` error logging
+- <img width="1343" height="153" alt="logs" src="https://github.com/user-attachments/assets/9dfab7cc-bff9-4dfe-bdd0-94818edc38f1" />
+
 
 ---
 
@@ -55,7 +60,9 @@ Rather than sorting video files into folders, Bipod Video samples frames, tracks
 - ByteTrack multi-frame object tracking (`trackers` package)
 - Priority-based video classification (`person` > pets/wildlife > vehicles)
 - Peak-confidence cropped object snapshots (with 10% bounding-box padding and path-hash deduplication)
+- <img width="700" height="280" alt="snapshots" src="https://github.com/user-attachments/assets/af15de2b-5250-4afb-95e8-ca850080d37a" />
 - Searchable CSV event database (`events.csv`) & per-video summary reports (`video_summary.csv`)
+- <img width="1451" height="370" alt="camerasql" src="https://github.com/user-attachments/assets/10cd5bab-2544-4089-81a7-a359dcc44697" />
 - Fault-tolerant processing with track/snapshot safety caps (`500` tracks / `200` snapshots per video) and `failures.csv` logging
 
 Instead of manually watching ten hours of footage, you can search `video_summary.csv` or `events.csv` for **Person**, **Car**, **Dog**, **Cat**, **Bird**, **Bicycle**, or **Truck** and jump straight to the relevant timestamp and snapshot.
@@ -69,6 +76,8 @@ Bipod Live monitors live camera streams using a shared TensorRT inference engine
 
 Instead of endlessly recording empty driveways, paddocks, workshops, or hallways, Bipod Live captures events with bounded pre-event buffers, crash-safe recording, automatic recovery, SQLite indexing, and CSV track logging for later review.
 
+<img width="1380" height="550" alt="cameravideos" src="https://github.com/user-attachments/assets/7d36e78a-06c3-4453-b137-6226b2db3fba" />
+
 **Typical Uses**
 - Home security
 - Farm and rural property monitoring
@@ -78,6 +87,7 @@ Instead of endlessly recording empty driveways, paddocks, workshops, or hallways
 
 **Key Features**
 - Multi-camera real-time monitoring
+- <img width="1876" height="280" alt="cameralogs" src="https://github.com/user-attachments/assets/56b39b7f-559d-47cb-a2de-8e5fce142bb3" />
 - Shared RF-DETR TensorRT inference worker
 - Per-camera ByteTrack object tracking
 - Pre-event ring buffering & event-based recording
