@@ -4,6 +4,8 @@ Video event extractor using RF-DETR TensorRT.
 
 Requires:
     pip install rfdetr opencv-python tqdm supervision av trackers
+    sudo apt update && sudo apt install -y untrunc
+
 
 Example:
     python bipod-rtx-video-enhanced.py -i ~/Videos -o ~/Video_Events \
