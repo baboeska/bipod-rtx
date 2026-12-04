@@ -18,6 +18,7 @@ import multiprocessing as mp
 import os
 import queue
 import shutil
+import faulthandler
 import signal
 import sqlite3
 import subprocess
@@ -210,7 +211,7 @@ def force_kill_tree(proc: mp.Process | None) -> None:
             LOG.debug("taskkill failed for pid %s", pid, exc_info=True)
     else:
         try:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             try:
                 proc.kill()
@@ -529,7 +530,7 @@ def inference_process(
     det_cfg: dict[str, Any],
     track_cfg: dict[str, Any],
     cam_overrides: dict[str, dict[str, Any]],
-    input_queue: mp.Queue,
+    input_queues: dict[str, mp.Queue],
     output_queue: mp.Queue,
     stop_event: Any,
 ) -> None:
@@ -579,12 +580,26 @@ def inference_process(
 
         last_heartbeat = time.monotonic()
 
+        cam_names = list(input_queues.keys())
+        rr_idx = 0
         while not stop_event.is_set():
-
-            try:
-                packet = input_queue.get(timeout=0.5)
-
-            except queue.Empty:
+            packet = None
+            for _ in range(len(cam_names)):
+                cname = cam_names[rr_idx % len(cam_names)]
+                rr_idx += 1
+                try:
+                    packet = input_queues[cname].get_nowait()
+                    break
+                except queue.Empty:
+                    continue
+            if packet is None:
+                stop_event.wait(0.01)
+                now = time.monotonic()
+                if now - last_heartbeat >= 5.0:
+                    put_latest(output_queue, (HEARTBEAT_SENTINEL, now))
+                    last_heartbeat = now
+                continue
+            if False:
 
                 now = time.monotonic()
 
@@ -1451,7 +1466,7 @@ class Supervisor:
         self.stop = self.ctx.Event()
         self.thread_stop = threading.Event()
         self.status_queues: dict[str, Any] = {}
-        self.inference_input: Any = None
+        self.inference_inputs: dict[str, Any] = {}
         self.inference_output: Any = None
         self.model_path = str(model_path)
         self.model_cfg = cfg.get("detection", {})
@@ -1551,13 +1566,14 @@ class Supervisor:
             return
         if self.infer_process:
             terminate_process(self.infer_process, grace_sec=2.0)
-        close_mp_queue(self.inference_input)
+        for q in self.inference_inputs.values():
+            close_mp_queue(q)
         close_mp_queue(self.inference_output)
         
         self.track_ledger.flush(reason="inference_restart")
         self.inference_session += 1
 
-        self.inference_input = self.ctx.Queue(maxsize=max(16, len(self.recorders) * 8))
+        self.inference_inputs = {name: self.ctx.Queue(maxsize=1) for name in self.recorders}
         self.inference_output = self.ctx.Queue(maxsize=max(4, len(self.recorders) * 4))
         self.inference_ready = False
         self.pending_inference.clear()
@@ -1573,7 +1589,7 @@ class Supervisor:
                 self.model_cfg,
                 self.track_cfg,
                 self.cam_overrides,
-                self.inference_input,
+                self.inference_inputs,
                 self.inference_output,
                 self.stop,
             ),
@@ -1623,7 +1639,6 @@ class Supervisor:
                 self.camera_status[name] = status
                 if status in ("disconnected", "worker_error", "disabled"):
                     self.latest.pop(name, None)
-                    self.last_frame_seen_at[name] = 0.0
                     self.last_infer_sequence[name] = 0
                     self.next_infer[name] = 0.0
                     self.pending_inference.pop(name, None)
@@ -1668,7 +1683,10 @@ class Supervisor:
 
 
     def _dispatch_inference(self, name: str, packet: FramePacket, pending_timeout: float) -> None:
-        if not self.inference_ready or self.inference_input is None:
+        if not self.inference_ready:
+            return
+        iq = self.inference_inputs.get(name)
+        if iq is None:
             return
         now = time.monotonic()
         pending = self.pending_inference.get(name)
@@ -1685,19 +1703,19 @@ class Supervisor:
         if packet.sequence <= self.last_infer_sequence[name] or packet.timestamp < self.next_infer[name]:
             return
 
-        payload = (name, packet.generation, packet.sequence, packet.timestamp, packet.frame)
-        evicted = put_latest(self.inference_input, payload)
-        if evicted is not None and isinstance(evicted, tuple) and len(evicted) >= 3:
-            ev_name, ev_gen, ev_seq = evicted[0], evicted[1], evicted[2]
-            ev_pending = self.pending_inference.get(ev_name)
-            if ev_pending and ev_pending[0] == ev_gen and ev_pending[1] == ev_seq:
-                self.pending_inference.pop(ev_name, None)
+        if iq.full():
+            return
+        try:
+            iq.put_nowait((name, packet.generation, packet.sequence, packet.timestamp, packet.frame))
+        except (queue.Full, ValueError, OSError):
+            return
 
         self.pending_inference[name] = (packet.generation, packet.sequence, now)
         self.last_infer_sequence[name] = packet.sequence
         self.next_infer[name] = packet.timestamp + interval
 
     def run(self) -> None:
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
         for name in self.recorders:
             self.start_camera(name)
         self.start_inference()
@@ -1889,7 +1907,7 @@ class Supervisor:
             else:
                 LOG.warning("Storage manager thread did not exit within timeout; skipping final cleanup")
             for q in list(self.frame_queues.values()) + list(self.status_queues.values()) + [
-                self.inference_input,
+                *self.inference_inputs.values(),
                 self.inference_output,
             ]:
                 close_mp_queue(q)
