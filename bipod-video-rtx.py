@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """
 Video event extractor using RF-DETR TensorRT.
@@ -7,16 +6,16 @@ Requires:
     pip install rfdetr opencv-python tqdm supervision av trackers
 
 Example:
-    python bipod-video-rtx.py -i ~/Videos -o ~/Video_Events \
+    python bipod-rtx-video-enhanced.py -i ~/Videos -o ~/Video_Events \
         -m ./rfdetr_trt_model/rfdetr-large_fp16.trt --sample-sec 2.0
 """
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import sys
-import hashlib
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -24,9 +23,10 @@ from pathlib import Path
 import av
 import cv2
 import supervision as sv
+from rfdetr import RFDETRInference
+from rfdetr.assets.coco_classes import COCO_CLASSES
 from tqdm import tqdm
 from trackers import ByteTrackTracker
-from rfdetr import RFDETRInference
 
 
 # --- CONFIGURATION ---
@@ -34,8 +34,8 @@ from rfdetr import RFDETRInference
 MODEL_PATH = "./rfdetr_trt_model/rfdetr-large_fp16.trt"
 DEFAULT_SOURCE = "~/Videos"
 DEFAULT_OUTPUT = "~/Video_Events"
-DEFAULT_CONF = 0.40
-DEFAULT_SAMPLE_SEC = 2.0
+DEFAULT_CONF = 0.4
+DEFAULT_SAMPLE_SEC = 0.5
 
 MAX_TRACKS_PER_VIDEO = 500
 MAX_SNAPSHOTS_PER_VIDEO = 200
@@ -79,7 +79,7 @@ def is_within(path, parent):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(prog="bipod-video-rtx")
+    parser = argparse.ArgumentParser(prog="bipod-rtx-video-enhanced")
 
     parser.add_argument("--input", "-i", default=DEFAULT_SOURCE)
     parser.add_argument("--output", "-o", default=DEFAULT_OUTPUT)
@@ -96,8 +96,8 @@ def parse_args():
     parser.add_argument(
         "--mode",
         choices=["resize", "tile", "auto"],
-        default="auto",
-        help="resize: fast; tile: slower/high accuracy; auto: tile large frames",
+        default="resize",
+        help="resize: full-frame (best for cars/large objects); tile: small distant objects; auto: tile large frames",
     )
 
     parser.add_argument(
@@ -126,6 +126,12 @@ def parse_args():
         type=int,
         default=1920,
         help="Downscale frames larger than this before processing",
+    )
+
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print per-frame raw detection and tracker debug output",
     )
 
     return parser.parse_args()
@@ -201,9 +207,7 @@ def predict_frame(img, args, rtdetr_predict_rgb, slicer):
 
 
 def unique_video_prefix(video_rel):
-    """
-    Produce a unique, filesystem-safe prefix from a relative video path.
-    """
+    """Produce a unique, filesystem-safe prefix from a relative video path."""
     rel = Path(video_rel)
 
     readable = "_".join(rel.with_suffix("").parts)
@@ -226,7 +230,6 @@ def process_video(
     snapshot_dir,
     rtdetr_predict_rgb,
     slicer,
-    class_names,
 ):
     events = []
     video_prefix = unique_video_prefix(video_rel)
@@ -256,7 +259,14 @@ def process_video(
 
         sampled_fps = native_fps / frames_to_skip
 
-        tracker = ByteTrackTracker(frame_rate=sampled_fps)
+        tracker = ByteTrackTracker(
+            frame_rate=sampled_fps,
+            track_activation_threshold=args.conf,
+            minimum_consecutive_frames=1,
+            minimum_iou_threshold=0.3,
+            lost_track_buffer=60,
+        )
+
 
         active_tracks = {}
         frame_idx = 0
@@ -283,13 +293,36 @@ def process_video(
                     slicer,
                 )
 
-                # Only call update ONCE
+                if args.debug:
+                    print("\n--- RAW RF-DETR OUTPUT ---")
+                    print("Count:", len(detections))
+                    if len(detections) > 0:
+                        print("Boxes:", detections.xyxy[:5])
+                        print("Confidence:", detections.confidence[:5])
+                        print("Class IDs:", detections.class_id[:20])
+                    print("--------------------------")
+
                 detections = tracker.update(detections)
 
-                # Check for tracker IDs and class IDs instead of the stripped .data dict
-                if detections.tracker_id is None or detections.class_id is None:
+                if (
+                    len(detections) == 0
+                    or detections.tracker_id is None
+                    or detections.class_id is None
+                    or detections.confidence is None
+                ):
                     frame_idx += 1
                     continue
+
+                if args.debug:
+                    print("\n--- TRACKER DEBUG ---")
+                    print("Detection count:", len(detections))
+                    print("Class IDs:", detections.class_id.tolist())
+                    print("Tracker IDs:", detections.tracker_id.tolist())
+                    print("Mapped classes:", [
+                        COCO_CLASSES.get(int(cid), "UNKNOWN")
+                        for cid in detections.class_id
+                    ])
+                    print("---------------------")
 
                 for xyxy, conf, cls_id, track_id in zip(
                     detections.xyxy,
@@ -297,25 +330,23 @@ def process_video(
                     detections.class_id,
                     detections.tracker_id,
                 ):
-
                     if track_id is None:
                         continue
 
                     track_id = int(track_id)
                     cls_idx = int(cls_id)
-                    
-                    # Safely handle both list and dict formats for class names
-                    if isinstance(class_names, dict):
-                        class_name = str(class_names.get(cls_idx, str(cls_idx)))
-                    else:
-                        class_name = str(class_names[cls_idx])
-                    if class_name not in ALLOWED_CLASSES:
+
+                    # RF-DETR COCO category IDs are sparse and 1-based.
+                    class_name = COCO_CLASSES.get(cls_idx)
+
+                    if class_name is None or class_name not in ALLOWED_CLASSES:
                         continue
 
                     conf_float = float(conf)
 
                     is_new_track = track_id not in active_tracks
                     is_new_peak = False
+                    old_snapshot_file = ""
 
                     if is_new_track:
 
@@ -327,8 +358,8 @@ def process_video(
                             "start_time": timestamp_sec,
                             "last_seen": timestamp_sec,
                             "peak_conf": conf_float,
-                            "snapshot_file": "",
-                        }
+                            "snapshot_file": "",}
+                        
 
                         is_new_peak = True
 
@@ -339,6 +370,9 @@ def process_video(
 
                         if conf_float > track["peak_conf"]:
                             track["peak_conf"] = conf_float
+                            if track["class_name"] != class_name:
+                                old_snapshot_file = track["snapshot_file"]
+                                track["class_name"] = class_name
                             is_new_peak = True
 
                     if not is_new_peak:
@@ -346,7 +380,7 @@ def process_video(
 
                     x1, y1, x2, y2 = map(int, xyxy)
 
-                    # Clamp coordinates and apply padding.
+                    # Clamp coordinates and apply 10% padding.
                     pad_x = max(0, int((x2 - x1) * 0.1))
                     pad_y = max(0, int((y2 - y1) * 0.1))
 
@@ -386,7 +420,7 @@ def process_video(
 
                     snap_name = (
                         f"{video_prefix}_track{track_id}_"
-                        f"{class_name}.jpg"
+                        f"{track['class_name']}.jpg"
                     )
 
                     snap_path = os.path.join(
@@ -395,6 +429,17 @@ def process_video(
                     )
 
                     if cv2.imwrite(snap_path, crop):
+
+                        if old_snapshot_file and old_snapshot_file != snap_name:
+                            old_path = os.path.join(
+                                snapshot_dir,
+                                old_snapshot_file,
+                            )
+                            if os.path.exists(old_path):
+                                try:
+                                    os.remove(old_path)
+                                except OSError:
+                                    pass
 
                         track["snapshot_file"] = snap_name
 
@@ -661,26 +706,27 @@ def main():
         "class_counts",
     ]
 
-    csv_file, writer, csv_out = open_compatible_csv(
-        output_root,
-        "events.csv",
-        event_fields,
-    )
-
-    summary_file, summary_writer, csv_sum = open_compatible_csv(
-        output_root,
-        "video_summary.csv",
-        summary_fields,
-    )
-
     csv_err = os.path.join(
         output_root,
         "failures.csv",
     )
 
+    csv_file = None
+    summary_file = None
     cumulative_counts = Counter()
 
     try:
+        csv_file, writer, csv_out = open_compatible_csv(
+            output_root,
+            "events.csv",
+            event_fields,
+        )
+
+        summary_file, summary_writer, csv_sum = open_compatible_csv(
+            output_root,
+            "video_summary.csv",
+            summary_fields,
+        )
 
         pbar = tqdm(
             all_videos,
@@ -704,7 +750,6 @@ def main():
                     snapshot_dir,
                     rtdetr_predict_rgb,
                     slicer,
-                    predictor.names,
                 )
 
                 for event in events:
@@ -767,8 +812,10 @@ def main():
                     )
 
     finally:
-        csv_file.close()
-        summary_file.close()
+        if csv_file is not None:
+            csv_file.close()
+        if summary_file is not None:
+            summary_file.close()
 
     print(f"\nAll done! Events saved to: {csv_out}")
     print(f"Video summaries saved to: {csv_sum}")
@@ -779,3 +826,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
